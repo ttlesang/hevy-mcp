@@ -2,6 +2,7 @@ import "dotenv/config";
 import http from "http";
 import crypto from "crypto";
 import express, { Request, Response } from "express";
+import cors from "cors";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import {
@@ -250,6 +251,13 @@ const PORT = parseInt(process.env.PORT ?? "3000", 10);
 const BASE_URL = process.env.BASE_URL ?? `http://localhost:${PORT}`;
 
 const app = express();
+app.use(cors({
+  origin: "*",
+  methods: ["GET", "POST", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization", "mcp-session-id"],
+  exposedHeaders: ["mcp-session-id"],
+  credentials: true,
+}));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
@@ -373,7 +381,7 @@ app.post("/oauth/token", (req: Request, res: Response) => {
   res.json({
     access_token,
     token_type: "bearer",
-    expires_in: 3600,
+    expires_in: 86400,
   });
 });
 
@@ -402,6 +410,10 @@ app.get("/health", (_req: Request, res: Response) => {
 // ── MCP endpoints (protected) ──────────────────────────────────────────────
 
 app.get("/sse", requireBearer as express.RequestHandler, async (req: Request, res: Response) => {
+  const authHeader = req.headers["authorization"];
+  console.log("[SSE] GET /sse — headers:", JSON.stringify(req.headers));
+  console.log("[SSE] Token présent :", authHeader ? "oui" : "non");
+
   const transport = new SSEServerTransport("/messages", res);
   transports.set(transport.sessionId, transport);
 

@@ -10,7 +10,9 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",
+    "@types/cors": "^2.8.19",
     "axios": "^1.7.0",
+    "cors": "^2.8.6",
     "dotenv": "^16.4.0",
     "express": "^5.2.1"
   },
