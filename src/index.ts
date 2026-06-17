@@ -1,5 +1,6 @@
 import "dotenv/config";
 import http from "http";
+import crypto from "crypto";
 import express, { Request, Response } from "express";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
@@ -212,21 +213,195 @@ async function handleToolCall(request: { params: { name: string; arguments?: Rec
   }
 }
 
+// ── OAuth 2.0 state ────────────────────────────────────────────────────────
+
+interface OAuthClient {
+  client_id: string;
+  redirect_uris: string[];
+}
+
+interface AuthCode {
+  client_id: string;
+  redirect_uri: string;
+  code_challenge: string;
+  code_challenge_method: string;
+  expires_at: number;
+}
+
+const oauthClients = new Map<string, OAuthClient>();
+const authCodes = new Map<string, AuthCode>();
+const accessTokens = new Set<string>();
+
+function verifyPkce(verifier: string, challenge: string, method: string): boolean {
+  if (method === "S256") {
+    const hash = crypto
+      .createHash("sha256")
+      .update(verifier)
+      .digest("base64url");
+    return hash === challenge;
+  }
+  // plain
+  return verifier === challenge;
+}
+
 // ── HTTP / SSE server ──────────────────────────────────────────────────────
 
 const PORT = parseInt(process.env.PORT ?? "3000", 10);
+const BASE_URL = process.env.BASE_URL ?? `http://localhost:${PORT}`;
 
 const app = express();
 app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
 
 // Active SSE transports keyed by session ID
 const transports = new Map<string, SSEServerTransport>();
+
+// ── OAuth discovery ────────────────────────────────────────────────────────
+
+app.get("/.well-known/oauth-authorization-server", (_req: Request, res: Response) => {
+  res.json({
+    issuer: BASE_URL,
+    authorization_endpoint: `${BASE_URL}/oauth/authorize`,
+    token_endpoint: `${BASE_URL}/oauth/token`,
+    registration_endpoint: `${BASE_URL}/oauth/register`,
+    response_types_supported: ["code"],
+    grant_types_supported: ["authorization_code"],
+    code_challenge_methods_supported: ["S256", "plain"],
+    token_endpoint_auth_methods_supported: ["none"],
+  });
+});
+
+// ── Dynamic client registration (RFC 7591) ─────────────────────────────────
+
+app.post("/oauth/register", (req: Request, res: Response) => {
+  const { redirect_uris = [], client_name } = req.body as {
+    redirect_uris?: string[];
+    client_name?: string;
+  };
+
+  const client_id = crypto.randomUUID();
+  const client: OAuthClient = { client_id, redirect_uris };
+  oauthClients.set(client_id, client);
+
+  console.log(`OAuth: registered client ${client_id} (${client_name ?? "unnamed"})`);
+  res.status(201).json({
+    client_id,
+    client_id_issued_at: Math.floor(Date.now() / 1000),
+    redirect_uris,
+    grant_types: ["authorization_code"],
+    response_types: ["code"],
+    token_endpoint_auth_method: "none",
+  });
+});
+
+// ── Authorization endpoint ─────────────────────────────────────────────────
+
+app.get("/oauth/authorize", (req: Request, res: Response) => {
+  const {
+    client_id,
+    redirect_uri,
+    state,
+    code_challenge,
+    code_challenge_method = "S256",
+  } = req.query as Record<string, string>;
+
+  if (!client_id || !redirect_uri || !code_challenge) {
+    res.status(400).json({ error: "invalid_request", error_description: "Missing required parameters" });
+    return;
+  }
+
+  const code = crypto.randomBytes(32).toString("base64url");
+  authCodes.set(code, {
+    client_id,
+    redirect_uri,
+    code_challenge,
+    code_challenge_method,
+    expires_at: Date.now() + 5 * 60 * 1000, // 5 min
+  });
+
+  const target = new URL(redirect_uri);
+  target.searchParams.set("code", code);
+  if (state) target.searchParams.set("state", state);
+
+  console.log(`OAuth: auto-approved auth for client ${client_id}`);
+  res.redirect(target.toString());
+});
+
+// ── Token endpoint ─────────────────────────────────────────────────────────
+
+app.post("/oauth/token", (req: Request, res: Response) => {
+  const { grant_type, code, code_verifier, redirect_uri } = req.body as Record<string, string>;
+
+  if (grant_type !== "authorization_code") {
+    res.status(400).json({ error: "unsupported_grant_type" });
+    return;
+  }
+
+  if (!code || !code_verifier) {
+    res.status(400).json({ error: "invalid_request", error_description: "Missing code or code_verifier" });
+    return;
+  }
+
+  const stored = authCodes.get(code);
+  if (!stored) {
+    res.status(400).json({ error: "invalid_grant", error_description: "Unknown or expired code" });
+    return;
+  }
+
+  if (Date.now() > stored.expires_at) {
+    authCodes.delete(code);
+    res.status(400).json({ error: "invalid_grant", error_description: "Code expired" });
+    return;
+  }
+
+  if (stored.redirect_uri !== redirect_uri) {
+    res.status(400).json({ error: "invalid_grant", error_description: "redirect_uri mismatch" });
+    return;
+  }
+
+  if (!verifyPkce(code_verifier, stored.code_challenge, stored.code_challenge_method)) {
+    res.status(400).json({ error: "invalid_grant", error_description: "PKCE verification failed" });
+    return;
+  }
+
+  authCodes.delete(code);
+
+  const access_token = crypto.randomUUID();
+  accessTokens.add(access_token);
+
+  console.log(`OAuth: issued access token for client ${stored.client_id}`);
+  res.json({
+    access_token,
+    token_type: "bearer",
+    expires_in: 3600,
+  });
+});
+
+// ── Bearer token middleware ────────────────────────────────────────────────
+
+function requireBearer(req: Request, res: Response, next: () => void): void {
+  const auth = req.headers["authorization"];
+  if (!auth || !auth.startsWith("Bearer ")) {
+    res.status(401).json({ error: "unauthorized", error_description: "Missing Bearer token" });
+    return;
+  }
+  const token = auth.slice(7);
+  if (!accessTokens.has(token)) {
+    res.status(401).json({ error: "unauthorized", error_description: "Invalid or expired token" });
+    return;
+  }
+  next();
+}
+
+// ── Health (public) ────────────────────────────────────────────────────────
 
 app.get("/health", (_req: Request, res: Response) => {
   res.json({ status: "ok" });
 });
 
-app.get("/sse", async (req: Request, res: Response) => {
+// ── MCP endpoints (protected) ──────────────────────────────────────────────
+
+app.get("/sse", requireBearer as express.RequestHandler, async (req: Request, res: Response) => {
   const transport = new SSEServerTransport("/messages", res);
   transports.set(transport.sessionId, transport);
 
@@ -242,7 +417,7 @@ app.get("/sse", async (req: Request, res: Response) => {
   await sseServer.connect(transport);
 });
 
-app.post("/messages", async (req: Request, res: Response) => {
+app.post("/messages", requireBearer as express.RequestHandler, async (req: Request, res: Response) => {
   const sessionId = req.query.sessionId as string;
   const transport = transports.get(sessionId);
 
@@ -263,4 +438,5 @@ function registerHandlers(s: Server) {
 
 http.createServer(app).listen(PORT, () => {
   console.log(`Hevy MCP server listening on port ${PORT}`);
+  console.log(`OAuth discovery: ${BASE_URL}/.well-known/oauth-authorization-server`);
 });
