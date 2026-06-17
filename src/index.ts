@@ -4,7 +4,7 @@ import crypto from "crypto";
 import express, { Request, Response } from "express";
 import cors from "cors";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
@@ -261,10 +261,17 @@ app.use(cors({
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// Active SSE transports keyed by session ID
-const transports = new Map<string, SSEServerTransport>();
+// Active transports keyed by session ID
+const transports = new Map<string, StreamableHTTPServerTransport>();
 
 // ── OAuth discovery ────────────────────────────────────────────────────────
+
+app.get("/.well-known/oauth-protected-resource", (_req: Request, res: Response) => {
+  res.json({
+    resource: BASE_URL,
+    authorization_servers: [BASE_URL],
+  });
+});
 
 app.get("/.well-known/oauth-authorization-server", (_req: Request, res: Response) => {
   res.json({
@@ -407,38 +414,33 @@ app.get("/health", (_req: Request, res: Response) => {
   res.json({ status: "ok" });
 });
 
-// ── MCP endpoints (protected) ──────────────────────────────────────────────
+// ── MCP endpoint (protected, GET + POST) ──────────────────────────────────
 
-app.get("/sse", requireBearer as express.RequestHandler, async (req: Request, res: Response) => {
-  const authHeader = req.headers["authorization"];
-  console.log("[SSE] GET /sse — headers:", JSON.stringify(req.headers));
-  console.log("[SSE] Token présent :", authHeader ? "oui" : "non");
+app.all("/sse", requireBearer as express.RequestHandler, async (req: Request, res: Response) => {
+  console.log(`[MCP] ${req.method} /sse — session: ${req.headers["mcp-session-id"] ?? "new"}`);
 
-  const transport = new SSEServerTransport("/messages", res);
-  transports.set(transport.sessionId, transport);
-
-  res.on("close", () => {
-    transports.delete(transport.sessionId);
-  });
-
-  const sseServer = new Server(
-    { name: "hevy-mcp", version: "1.0.0" },
-    { capabilities: { tools: {} } }
-  );
-  registerHandlers(sseServer);
-  await sseServer.connect(transport);
-});
-
-app.post("/messages", requireBearer as express.RequestHandler, async (req: Request, res: Response) => {
-  const sessionId = req.query.sessionId as string;
-  const transport = transports.get(sessionId);
+  const sessionId = (req.headers["mcp-session-id"] as string | undefined) ?? crypto.randomUUID();
+  let transport = transports.get(sessionId);
 
   if (!transport) {
-    res.status(404).json({ error: "Session not found" });
-    return;
+    transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: () => sessionId,
+    });
+    transports.set(sessionId, transport);
+
+    const mcpServer = new Server(
+      { name: "hevy-mcp", version: "1.0.0" },
+      { capabilities: { tools: {} } }
+    );
+    registerHandlers(mcpServer);
+    await mcpServer.connect(transport);
+
+    transport.onclose = () => {
+      transports.delete(sessionId);
+    };
   }
 
-  await transport.handlePostMessage(req, res);
+  await transport.handleRequest(req, res, req.body);
 });
 
 function registerHandlers(s: Server) {
