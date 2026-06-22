@@ -195,6 +195,7 @@ export interface RoutineExerciseInput {
 
 export interface CreateRoutineInput {
   title: string;
+  folder_id?: number | null;
   notes?: string | null;
   exercises: RoutineExerciseInput[];
 }
@@ -430,7 +431,12 @@ export class HevyClient {
 
   async createRoutine(routine: CreateRoutineInput): Promise<Routine> {
     try {
-      const res = await this.client.post("/v1/routines", { routine });
+      const res = await this.client.post("/v1/routines", {
+        routine: {
+          ...routine,
+          folder_id: routine.folder_id ?? null,
+        },
+      });
       return res.data.routine ?? res.data;
     } catch (err) {
       this.handleError(err);

@@ -211,6 +211,7 @@ const listRoutinesArgsSchema = paginationArgsSchema;
 const getRoutineArgsSchema = z.object({ routineId: requiredString });
 const createRoutineArgsSchema = z.object({
   title: requiredString,
+  folder_id: nullableInt,
   notes: z.string().nullable().optional(),
   exercises: z.array(routineWriteExerciseSchema),
 });
@@ -833,6 +834,10 @@ const TOOLS: ToolDefinition[] = [
       required: ["title", "exercises"],
       properties: {
         title: { type: "string", description: "Titre de la routine" },
+        folder_id: {
+          type: "number",
+          description: "ID du dossier cible, ou null pour My Routines (optionnel)",
+        },
         notes: { type: "string", description: "Notes de la routine (optionnel)" },
         exercises: {
           type: "array",
@@ -1303,12 +1308,15 @@ function verifyPkce(verifier: string, challenge: string, method: string): boolea
 
 const PORT = parseInt(process.env.PORT ?? "3000", 10);
 const BASE_URL = process.env.BASE_URL ?? `http://localhost:${PORT}`;
+const MCP_CANONICAL_PATH = "/mcp";
+const MCP_LEGACY_PATH = "/sse";
+const MCP_RESOURCE_URL = `${BASE_URL}${MCP_CANONICAL_PATH}`;
 
 const app = express();
 app.use(
   cors({
     origin: "*",
-    methods: ["GET", "POST", "OPTIONS"],
+    methods: ["GET", "POST", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization", "mcp-session-id"],
     exposedHeaders: ["mcp-session-id"],
     credentials: true,
@@ -1321,7 +1329,7 @@ const transports = new Map<string, StreamableHTTPServerTransport>();
 
 app.get("/.well-known/oauth-protected-resource", (_req: Request, res: Response) => {
   res.json({
-    resource: BASE_URL,
+    resource: MCP_RESOURCE_URL,
     authorization_servers: [BASE_URL],
   });
 });
@@ -1486,39 +1494,71 @@ app.get("/health", (_req: Request, res: Response) => {
   res.json({ status: "ok" });
 });
 
-app.all(
-  "/sse",
-  requireBearer as express.RequestHandler,
-  async (req: Request, res: Response) => {
-    console.log(
-      `[MCP] ${req.method} /sse — session: ${req.headers["mcp-session-id"] ?? "new"}`
+async function handleMcpRequest(req: Request, res: Response): Promise<void> {
+  console.log(
+    `[MCP] ${req.method} ${req.path} - session: ${req.headers["mcp-session-id"] ?? "new"}`
+  );
+
+  const sessionId =
+    (req.headers["mcp-session-id"] as string | undefined) ?? crypto.randomUUID();
+  let transport = transports.get(sessionId);
+
+  if (!transport) {
+    transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: () => sessionId,
+    });
+    transports.set(sessionId, transport);
+
+    const mcpServer = new Server(
+      { name: "hevy-mcp", version: "1.0.0" },
+      { capabilities: { tools: {} } }
     );
+    registerHandlers(mcpServer);
+    await mcpServer.connect(transport);
 
-    const sessionId =
-      (req.headers["mcp-session-id"] as string | undefined) ?? crypto.randomUUID();
-    let transport = transports.get(sessionId);
-
-    if (!transport) {
-      transport = new StreamableHTTPServerTransport({
-        sessionIdGenerator: () => sessionId,
-      });
-      transports.set(sessionId, transport);
-
-      const mcpServer = new Server(
-        { name: "hevy-mcp", version: "1.0.0" },
-        { capabilities: { tools: {} } }
-      );
-      registerHandlers(mcpServer);
-      await mcpServer.connect(transport);
-
-      transport.onclose = () => {
-        transports.delete(sessionId);
-      };
-    }
-
-    await transport.handleRequest(req, res, req.body);
+    transport.onclose = () => {
+      transports.delete(sessionId);
+    };
   }
-);
+
+  await transport.handleRequest(req, res, req.body);
+}
+
+function handleProtectedMcpRequest(req: Request, res: Response): void {
+  requireBearer(req, res, () => {
+    void handleMcpRequest(req, res).catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`[MCP] Request failed: ${message}`);
+      if (!res.headersSent) {
+        res.status(500).json({ error: "internal_error", error_description: message });
+      }
+    });
+  });
+}
+
+app.get("/", (req: Request, res: Response) => {
+  const hasMcpHeaders =
+    typeof req.headers.authorization === "string" ||
+    typeof req.headers["mcp-session-id"] === "string";
+
+  if (hasMcpHeaders) {
+    handleProtectedMcpRequest(req, res);
+    return;
+  }
+
+  res.json({
+    name: "hevy-mcp",
+    status: "ok",
+    mcp_endpoint: MCP_RESOURCE_URL,
+    legacy_endpoints: [`${BASE_URL}${MCP_LEGACY_PATH}`, BASE_URL],
+    oauth_authorization_server: `${BASE_URL}/.well-known/oauth-authorization-server`,
+    oauth_protected_resource: `${BASE_URL}/.well-known/oauth-protected-resource`,
+  });
+});
+
+app.post("/", handleProtectedMcpRequest);
+app.delete("/", handleProtectedMcpRequest);
+app.all([MCP_CANONICAL_PATH, MCP_LEGACY_PATH], handleProtectedMcpRequest);
 
 function registerHandlers(server: Server) {
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
@@ -1530,4 +1570,5 @@ function registerHandlers(server: Server) {
 http.createServer(app).listen(PORT, () => {
   console.log(`Hevy MCP server listening on port ${PORT}`);
   console.log(`OAuth discovery: ${BASE_URL}/.well-known/oauth-authorization-server`);
+  console.log(`MCP endpoint: ${MCP_RESOURCE_URL}`);
 });
