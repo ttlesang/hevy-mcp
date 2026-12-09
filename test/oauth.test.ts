@@ -132,6 +132,8 @@ describe("authorization", () => {
     assert.equal(response.status, 200);
     assert.match(await response.text(), /Mot de passe du serveur/);
     assert.equal(response.headers.get("x-frame-options"), "DENY");
+    // form-action would also block the redirect to the client after approval.
+    assert.doesNotMatch(response.headers.get("content-security-policy")!, /form-action/);
   });
 
   test("unknown client or unregistered redirect_uri is a plain 400", async () => {
