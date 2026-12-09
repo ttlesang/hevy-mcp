@@ -1,0 +1,41 @@
+# Hevy MCP server behind a TLS reverse proxy (Caddy on the "edge" network).
+#
+# The image is built and published to ghcr.io by .github/workflows/docker.yml
+# on every push to main. The container publishes no port: only the proxy
+# reaches it, as hevy-mcp:3000. Caddyfile entry:
+#
+#   mcp-hevy.example.com {
+#       reverse_proxy hevy-mcp:3000
+#   }
+#
+# 1. docker network create edge        (once; skip if the proxy already made it)
+# 2. cp .env.example .env               and fill in the values (chmod 600 .env)
+# 3. docker login ghcr.io               (the image is private)
+# 4. docker compose pull && docker compose up -d
+#
+# Pin a given build with HEVY_MCP_IMAGE=ghcr.io/ttlesang/hevy-mcp:sha-<commit>.
+services:
+  hevy-mcp:
+    image: ${HEVY_MCP_IMAGE:-ghcr.io/ttlesang/hevy-mcp:latest}
+    build: .
+    container_name: hevy-mcp
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # One proxy (Caddy) in front: req.ip is then the real client address.
+      - TRUST_PROXY_HOPS=1
+    expose:
+      - "3000"
+    networks:
+      - edge
+    # Registered OAuth clients and hashed tokens.
+    volumes:
+      - hevy_mcp_data:/data
+    mem_limit: 256m
+
+volumes:
+  hevy_mcp_data:
+
+networks:
+  edge:
+    external: true
