@@ -279,8 +279,10 @@ function renderAuthorizePage(
       "X-Frame-Options": "DENY",
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "no-referrer",
+      // No form-action: browsers apply it to the redirect that follows the
+      // POST, which would block the hop back to the client's redirect_uri.
       "Content-Security-Policy":
-        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+        "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
     })
     .type("html").send(`<!doctype html>
 <html lang="fr">
