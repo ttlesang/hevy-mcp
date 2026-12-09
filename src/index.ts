@@ -2,11 +2,11 @@ import "dotenv/config";
 import http from "http";
 import crypto from "crypto";
 import express, { Request, Response } from "express";
-import cors from "cors";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
   CallToolRequestSchema,
+  isInitializeRequest,
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import { z, ZodError } from "zod";
@@ -18,6 +18,7 @@ import {
   Workout,
   WorkoutSet,
 } from "./hevyClient.js";
+import { createOAuth, MIN_ADMIN_PASSWORD_LENGTH } from "./oauth.js";
 
 type ToolDefinition = {
   name: string;
@@ -1277,283 +1278,127 @@ async function handleToolCall(request: {
   }
 }
 
-interface OAuthClient {
-  client_id: string;
-  redirect_uris: string[];
-}
-
-interface AuthCode {
-  client_id: string;
-  redirect_uri: string;
-  code_challenge: string;
-  code_challenge_method: string;
-  expires_at: number;
-}
-
-const oauthClients = new Map<string, OAuthClient>();
-const authCodes = new Map<string, AuthCode>();
-const accessTokens = new Set<string>();
-
-function verifyPkce(verifier: string, challenge: string, method: string): boolean {
-  if (method === "S256") {
-    const hash = crypto
-      .createHash("sha256")
-      .update(verifier)
-      .digest("base64url");
-    return hash === challenge;
-  }
-
-  return verifier === challenge;
-}
-
 const PORT = parseInt(process.env.PORT ?? "3000", 10);
-const BASE_URL = process.env.BASE_URL ?? `http://localhost:${PORT}`;
+const BASE_URL = (process.env.BASE_URL ?? `http://localhost:${PORT}`).replace(/\/+$/, "");
 const MCP_CANONICAL_PATH = "/mcp";
 const MCP_LEGACY_PATH = "/sse";
 const MCP_RESOURCE_URL = `${BASE_URL}${MCP_CANONICAL_PATH}`;
+const MAX_SESSIONS = 20;
+const SESSION_IDLE_TTL_MS = 15 * 60 * 1000;
+
+const adminPassword = process.env.HEVY_MCP_ADMIN_PASSWORD ?? "";
+if (adminPassword.length < MIN_ADMIN_PASSWORD_LENGTH) {
+  console.error(
+    `Error: HEVY_MCP_ADMIN_PASSWORD must be set (min ${MIN_ADMIN_PASSWORD_LENGTH} characters). ` +
+      "It protects the OAuth authorization page."
+  );
+  process.exit(1);
+}
+
+const oauth = createOAuth({
+  baseUrl: BASE_URL,
+  resourceUrl: MCP_RESOURCE_URL,
+  adminPassword,
+  storePath: process.env.HEVY_MCP_STORE ?? "data/oauth.json",
+});
 
 const app = express();
-app.use(
-  cors({
-    origin: "*",
-    methods: ["GET", "POST", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization", "mcp-session-id"],
-    exposedHeaders: ["mcp-session-id"],
-    credentials: true,
-  })
-);
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
-
-const transports = new Map<string, StreamableHTTPServerTransport>();
-
-app.get("/.well-known/oauth-protected-resource", (_req: Request, res: Response) => {
-  res.json({
-    resource: MCP_RESOURCE_URL,
-    authorization_servers: [BASE_URL],
-  });
-});
-
-app.get("/.well-known/oauth-authorization-server", (_req: Request, res: Response) => {
-  res.json({
-    issuer: BASE_URL,
-    authorization_endpoint: `${BASE_URL}/oauth/authorize`,
-    token_endpoint: `${BASE_URL}/oauth/token`,
-    registration_endpoint: `${BASE_URL}/oauth/register`,
-    response_types_supported: ["code"],
-    grant_types_supported: ["authorization_code"],
-    code_challenge_methods_supported: ["S256", "plain"],
-    token_endpoint_auth_methods_supported: ["none"],
-  });
-});
-
-app.post("/oauth/register", (req: Request, res: Response) => {
-  const { redirect_uris = [], client_name } = req.body as {
-    redirect_uris?: string[];
-    client_name?: string;
-  };
-
-  const client_id = crypto.randomUUID();
-  const client: OAuthClient = { client_id, redirect_uris };
-  oauthClients.set(client_id, client);
-
-  console.log(`OAuth: registered client ${client_id} (${client_name ?? "unnamed"})`);
-  res.status(201).json({
-    client_id,
-    client_id_issued_at: Math.floor(Date.now() / 1000),
-    redirect_uris,
-    grant_types: ["authorization_code"],
-    response_types: ["code"],
-    token_endpoint_auth_method: "none",
-  });
-});
-
-app.get("/oauth/authorize", (req: Request, res: Response) => {
-  const {
-    client_id,
-    redirect_uri,
-    state,
-    code_challenge,
-    code_challenge_method = "S256",
-  } = req.query as Record<string, string>;
-
-  if (!client_id || !redirect_uri || !code_challenge) {
-    res.status(400).json({
-      error: "invalid_request",
-      error_description: "Missing required parameters",
-    });
-    return;
-  }
-
-  const code = crypto.randomBytes(32).toString("base64url");
-  authCodes.set(code, {
-    client_id,
-    redirect_uri,
-    code_challenge,
-    code_challenge_method,
-    expires_at: Date.now() + 5 * 60 * 1000,
-  });
-
-  const target = new URL(redirect_uri);
-  target.searchParams.set("code", code);
-  if (state) target.searchParams.set("state", state);
-
-  console.log(`OAuth: auto-approved auth for client ${client_id}`);
-  res.redirect(target.toString());
-});
-
-app.post("/oauth/token", (req: Request, res: Response) => {
-  const { grant_type, code, code_verifier, redirect_uri } = req.body as Record<
-    string,
-    string
-  >;
-
-  if (grant_type !== "authorization_code") {
-    res.status(400).json({ error: "unsupported_grant_type" });
-    return;
-  }
-
-  if (!code || !code_verifier) {
-    res.status(400).json({
-      error: "invalid_request",
-      error_description: "Missing code or code_verifier",
-    });
-    return;
-  }
-
-  const stored = authCodes.get(code);
-  if (!stored) {
-    res.status(400).json({
-      error: "invalid_grant",
-      error_description: "Unknown or expired code",
-    });
-    return;
-  }
-
-  if (Date.now() > stored.expires_at) {
-    authCodes.delete(code);
-    res.status(400).json({
-      error: "invalid_grant",
-      error_description: "Code expired",
-    });
-    return;
-  }
-
-  if (stored.redirect_uri !== redirect_uri) {
-    res.status(400).json({
-      error: "invalid_grant",
-      error_description: "redirect_uri mismatch",
-    });
-    return;
-  }
-
-  if (!verifyPkce(code_verifier, stored.code_challenge, stored.code_challenge_method)) {
-    res.status(400).json({
-      error: "invalid_grant",
-      error_description: "PKCE verification failed",
-    });
-    return;
-  }
-
-  authCodes.delete(code);
-
-  const access_token = crypto.randomUUID();
-  accessTokens.add(access_token);
-
-  console.log(`OAuth: issued access token for client ${stored.client_id}`);
-  res.json({
-    access_token,
-    token_type: "bearer",
-    expires_in: 86400,
-  });
-});
-
-function requireBearer(req: Request, res: Response, next: () => void): void {
-  const auth = req.headers.authorization;
-  if (!auth || !auth.startsWith("Bearer ")) {
-    res.status(401).json({
-      error: "unauthorized",
-      error_description: "Missing Bearer token",
-    });
-    return;
-  }
-
-  const token = auth.slice(7);
-  if (!accessTokens.has(token)) {
-    res.status(401).json({
-      error: "unauthorized",
-      error_description: "Invalid or expired token",
-    });
-    return;
-  }
-
-  next();
-}
+app.disable("x-powered-by");
+// Number of reverse proxies in front of the server, so req.ip is the real
+// client address (used by the login lockout). 0 when exposed directly.
+app.set("trust proxy", parseInt(process.env.TRUST_PROXY_HOPS ?? "0", 10));
+app.use(oauth.router);
+app.use(express.json({ limit: "1mb" }));
 
 app.get("/health", (_req: Request, res: Response) => {
   res.json({ status: "ok" });
 });
 
+interface McpSession {
+  transport: StreamableHTTPServerTransport;
+  clientId: string;
+  lastUsed: number;
+}
+
+const sessions = new Map<string, McpSession>();
+
+function closeSession(sessionId: string): void {
+  const session = sessions.get(sessionId);
+  if (!session) return;
+  sessions.delete(sessionId);
+  void session.transport.close();
+}
+
+setInterval(() => {
+  const cutoff = Date.now() - SESSION_IDLE_TTL_MS;
+  for (const [sessionId, session] of sessions) {
+    if (session.lastUsed < cutoff) closeSession(sessionId);
+  }
+}, 60_000).unref();
+
+function jsonRpcError(res: Response, status: number, message: string): void {
+  res.status(status).json({ jsonrpc: "2.0", error: { code: -32000, message }, id: null });
+}
+
 async function handleMcpRequest(req: Request, res: Response): Promise<void> {
-  console.log(
-    `[MCP] ${req.method} ${req.path} - session: ${req.headers["mcp-session-id"] ?? "new"}`
-  );
+  const clientId = res.locals.clientId as string;
+  const sessionId = req.header("mcp-session-id");
 
-  const sessionId =
-    (req.headers["mcp-session-id"] as string | undefined) ?? crypto.randomUUID();
-  let transport = transports.get(sessionId);
-
-  if (!transport) {
-    transport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: () => sessionId,
-    });
-    transports.set(sessionId, transport);
-
-    const mcpServer = new Server(
-      { name: "hevy-mcp", version: "1.0.0" },
-      { capabilities: { tools: {} } }
-    );
-    registerHandlers(mcpServer);
-    await mcpServer.connect(transport);
-
-    transport.onclose = () => {
-      transports.delete(sessionId);
-    };
+  if (sessionId) {
+    const session = sessions.get(sessionId);
+    if (!session || session.clientId !== clientId) {
+      jsonRpcError(res, 404, "Session not found");
+      return;
+    }
+    session.lastUsed = Date.now();
+    await session.transport.handleRequest(req, res, req.body);
+    return;
   }
 
+  if (req.method !== "POST" || !isInitializeRequest(req.body)) {
+    jsonRpcError(res, 400, "Missing mcp-session-id header");
+    return;
+  }
+
+  if (sessions.size >= MAX_SESSIONS) {
+    const [oldest] = [...sessions.entries()].sort((a, b) => a[1].lastUsed - b[1].lastUsed)[0];
+    closeSession(oldest);
+  }
+
+  const transport: StreamableHTTPServerTransport = new StreamableHTTPServerTransport({
+    sessionIdGenerator: () => crypto.randomUUID(),
+    onsessioninitialized: (id) => {
+      sessions.set(id, { transport, clientId, lastUsed: Date.now() });
+    },
+  });
+  transport.onclose = () => {
+    if (transport.sessionId) sessions.delete(transport.sessionId);
+  };
+
+  const mcpServer = new Server(
+    { name: "hevy-mcp", version: "1.0.0" },
+    { capabilities: { tools: {} } }
+  );
+  registerHandlers(mcpServer);
+  await mcpServer.connect(transport);
   await transport.handleRequest(req, res, req.body);
 }
 
 function handleProtectedMcpRequest(req: Request, res: Response): void {
-  requireBearer(req, res, () => {
-    void handleMcpRequest(req, res).catch((error: unknown) => {
-      const message = error instanceof Error ? error.message : String(error);
-      console.error(`[MCP] Request failed: ${message}`);
-      if (!res.headersSent) {
-        res.status(500).json({ error: "internal_error", error_description: message });
-      }
+  oauth.requireBearer(req, res, () => {
+    handleMcpRequest(req, res).catch((error: unknown) => {
+      console.error(`[MCP] Request failed: ${error instanceof Error ? error.message : String(error)}`);
+      if (!res.headersSent) jsonRpcError(res, 500, "Internal error");
     });
   });
 }
 
 app.get("/", (req: Request, res: Response) => {
-  const hasMcpHeaders =
-    typeof req.headers.authorization === "string" ||
-    typeof req.headers["mcp-session-id"] === "string";
-
-  if (hasMcpHeaders) {
+  if (req.headers.authorization || req.headers["mcp-session-id"]) {
     handleProtectedMcpRequest(req, res);
     return;
   }
-
-  res.json({
-    name: "hevy-mcp",
-    status: "ok",
-    mcp_endpoint: MCP_RESOURCE_URL,
-    legacy_endpoints: [`${BASE_URL}${MCP_LEGACY_PATH}`, BASE_URL],
-    oauth_authorization_server: `${BASE_URL}/.well-known/oauth-authorization-server`,
-    oauth_protected_resource: `${BASE_URL}/.well-known/oauth-protected-resource`,
-  });
+  res.json({ name: "hevy-mcp", status: "ok", mcp_endpoint: MCP_RESOURCE_URL });
 });
 
 app.post("/", handleProtectedMcpRequest);
@@ -1569,6 +1414,5 @@ function registerHandlers(server: Server) {
 
 http.createServer(app).listen(PORT, () => {
   console.log(`Hevy MCP server listening on port ${PORT}`);
-  console.log(`OAuth discovery: ${BASE_URL}/.well-known/oauth-authorization-server`);
   console.log(`MCP endpoint: ${MCP_RESOURCE_URL}`);
 });
